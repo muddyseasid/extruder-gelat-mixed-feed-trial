@@ -1,0 +1,10 @@
+services:
+  app:
+    build: .
+    ports:
+      - "18457:8000"
+    environment:
+      PYTHONPATH: /app/src
+      PYTHONUNBUFFERED: "1"
+      EXTRUDER_DB_PATH: /tmp/extruder_ledger.db
+    restart: unless-stopped

@@ -56,6 +56,11 @@ class FaultReplayReport:
     retraction_max_delta: float
     retraction_passed: bool
     all_passed: bool
+    species_isolation_passed: bool = False
+    max_species_delta: float = 0.0
+    shadow_isolated: bool = False
+    changeover_consistent: bool = False
+    changeover_strategy: str = ""
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)

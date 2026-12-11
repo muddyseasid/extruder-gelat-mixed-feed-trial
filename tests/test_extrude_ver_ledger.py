@@ -154,5 +154,89 @@ class TestExtrudeVerLedger(unittest.TestCase):
             bad.validate()
 
 
+class TestLedgerShadowAndChangeover(unittest.TestCase):
+    def test_shadow_version_attach_and_clear(self) -> None:
+        ledger = ExtrudeVersionLedger(":memory:")
+        try:
+            self.assertIsNone(ledger.get_shadow_version_id())
+            ledger.set_shadow_version("cond-trial")
+            self.assertEqual(ledger.get_shadow_version_id(), "cond-trial")
+            audit = ledger.get_audit_snapshot()
+            self.assertEqual(audit.shadow_version_id, "cond-trial")
+            ledger.set_shadow_version(None)
+            self.assertIsNone(ledger.get_shadow_version_id())
+        finally:
+            ledger.close()
+
+    def test_changeover_decision_is_persisted_with_evidence_and_digest(self) -> None:
+        ledger = ExtrudeVersionLedger(":memory:")
+        try:
+            v1 = ledger.get_active_version()
+            rec = ledger.record_changeover_decision(
+                lot_key="CO-1",
+                version_id=v1.version_id,
+                strategy="long_window",
+                window_ms=180_000,
+                waste_segments=0,
+                changeover_ms=420_000.0,
+                mix_risk=0.01,
+                rationale="selected long_window",
+                evidence={"scores": {"long_window": 0.305}, "disqualifications": {}},
+                digest="abc123",
+            )
+            self.assertEqual(rec.digest, "abc123")
+            self.assertEqual(rec.strategy, "long_window")
+            stored = ledger.list_changeover_decisions(limit=5)
+            self.assertEqual(len(stored), 1)
+            self.assertEqual(stored[0].evidence["scores"]["long_window"], 0.305)
+            audit = ledger.get_audit_snapshot()
+            self.assertEqual(len(audit.recent_changeovers), 1)
+        finally:
+            ledger.close()
+
+    def test_legacy_schema_is_migrated_in_place(self) -> None:
+        import sqlite3
+
+        legacy_sql = """
+        CREATE TABLE extrude_versions (
+            version_id TEXT PRIMARY KEY, version_seq INTEGER UNIQUE NOT NULL,
+            gelat_baseline REAL NOT NULL, moisture_baseline REAL NOT NULL,
+            gelat_scale REAL NOT NULL, moisture_scale REAL NOT NULL,
+            outlier_z_limit REAL NOT NULL, softmax_temp REAL NOT NULL,
+            torque_clip_norm REAL NOT NULL, decay_factor REAL NOT NULL,
+            is_active INTEGER NOT NULL, created_ts_ms INTEGER NOT NULL, notes TEXT NOT NULL
+        );
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "legacy.db")
+            conn = sqlite3.connect(db_path)
+            conn.executescript(legacy_sql)
+            conn.execute(
+                "INSERT INTO extrude_versions VALUES "
+                "('cond-v1',1,84.5,26.2,4.0,2.5,3.2,1.0,6.0,0.92,1,1,'legacy')"
+            )
+            conn.commit()
+            conn.close()
+
+            ledger = ExtrudeVersionLedger(db_path)
+            try:
+                self.assertEqual(ledger.get_active_version().version_id, "cond-v1")
+                self.assertIsNone(ledger.get_shadow_version_id())
+                ledger.set_shadow_version("trial-legacy")
+                self.assertEqual(ledger.get_shadow_version_id(), "trial-legacy")
+                ledger.record_changeover_decision(
+                    "k", "cond-v1", "long_window", 1, 0, 1.0, 0.0, "r", {}, "d"
+                )
+                self.assertEqual(len(ledger.get_audit_snapshot().recent_changeovers), 1)
+            finally:
+                ledger.close()
+
+            reopened = ExtrudeVersionLedger(db_path)
+            try:
+                self.assertEqual(reopened.get_active_version().version_id, "cond-v1")
+            finally:
+                reopened.close()
+
+
 if __name__ == "__main__":
     unittest.main()

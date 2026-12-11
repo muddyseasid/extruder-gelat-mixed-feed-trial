@@ -109,6 +109,27 @@ class TorqueSnapshotRecord:
 
 
 @dataclass(frozen=True)
+class ChangeoverDecisionRecord:
+    """Persisted arbitration outcome for a species/recipe changeover."""
+
+    decision_id: int
+    lot_key: str
+    version_id: str
+    strategy: str
+    window_ms: int
+    waste_segments: int
+    changeover_ms: float
+    mix_risk: float
+    rationale: str
+    evidence: dict[str, object]
+    digest: str
+    created_ts_ms: int
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class LedgerAuditSnapshot:
     """Consolidated ledger summary exposed via audit APIs and CLI diagnostics."""
 
@@ -118,6 +139,8 @@ class LedgerAuditSnapshot:
     retracted_lots: int
     latest_snapshot: TorqueSnapshotRecord | None = None
     recent_lots: tuple[LotCommitRecord, ...] = field(default_factory=tuple)
+    shadow_version_id: str | None = None
+    recent_changeovers: tuple[ChangeoverDecisionRecord, ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -127,4 +150,6 @@ class LedgerAuditSnapshot:
             "retracted_lots": self.retracted_lots,
             "latest_snapshot": self.latest_snapshot.to_dict() if self.latest_snapshot else None,
             "recent_lots": [lot.to_dict() for lot in self.recent_lots],
+            "shadow_version_id": self.shadow_version_id,
+            "recent_changeovers": [c.to_dict() for c in self.recent_changeovers],
         }

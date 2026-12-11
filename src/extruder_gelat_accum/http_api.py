@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, Mapping
 from urllib.parse import parse_qs, urlparse
 
+from extruder_gelat_accum.changeover_arbiter import ChangeoverCandidate
 from extruder_gelat_accum.extrude_ver_ledger import (
+    ExtrudeRuleVersion,
     LedgerConflictError,
     LedgerNotFoundError,
 )
@@ -23,6 +25,8 @@ REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": f"{API_PREFIX}/ledger", "summary": "Inspect rule versions and accumulator"},
     {"method": "GET", "path": f"{API_PREFIX}/audit", "summary": "Read WAL ledger audit and snapshots"},
     {"method": "POST", "path": f"{API_PREFIX}/rollback", "summary": "Roll back active conditioning rule"},
+    {"method": "POST", "path": f"{API_PREFIX}/shadow", "summary": "Trial a recipe in an isolated shadow slot"},
+    {"method": "POST", "path": f"{API_PREFIX}/changeover", "summary": "Arbitrate and record changeover strategy"},
 )
 
 
@@ -83,6 +87,39 @@ class ExtruderHttpRouter:
                 )
                 return int(HTTPStatus.OK), result
 
+            if upper_method == "POST" and path == f"{API_PREFIX}/shadow":
+                payload = self._decode_json(body)
+                trial_rule = self._rule_from_payload(payload["trial_rule"])
+                samples = self._samples_from_payload(payload)
+                result = self._pipeline.evaluate_shadow_recipe(
+                    trial_rule=trial_rule,
+                    lot_key=str(payload["lot_key"]),
+                    samples=samples,
+                    watermark_ts_ms=int(payload["watermark_ts_ms"]),
+                )
+                return int(HTTPStatus.OK), result
+
+            if upper_method == "POST" and path == f"{API_PREFIX}/changeover":
+                payload = self._decode_json(body)
+                candidates_raw = payload.get("candidates")
+                candidates = None
+                if candidates_raw is not None:
+                    candidates = tuple(
+                        ChangeoverCandidate(
+                            strategy=str(c["strategy"]),
+                            window_ms=int(c["window_ms"]),
+                            waste_segments=int(c["waste_segments"]),
+                            changeover_ms=float(c["changeover_ms"]),
+                            mix_risk=float(c["mix_risk"]),
+                        )
+                        for c in candidates_raw
+                    )
+                result = self._pipeline.arbitrate_changeover(
+                    lot_key=str(payload.get("lot_key", "CHANGEOVER-DEFAULT")),
+                    candidates=candidates,
+                )
+                return int(HTTPStatus.OK), result
+
             return int(HTTPStatus.NOT_FOUND), {
                 "error": "not_found",
                 "method": upper_method,
@@ -103,6 +140,36 @@ class ExtruderHttpRouter:
         if not isinstance(decoded, dict):
             raise ValueError("JSON body must be an object")
         return decoded
+
+    @staticmethod
+    def _rule_from_payload(payload: Mapping[str, Any]) -> ExtrudeRuleVersion:
+        """Build a trial rule version from a JSON object (version_seq optional)."""
+        if not isinstance(payload, Mapping):
+            raise ValueError("trial_rule must be a JSON object")
+        return ExtrudeRuleVersion(
+            version_id=str(payload["version_id"]),
+            version_seq=int(payload.get("version_seq", 99)),
+            gelat_baseline=float(payload["gelat_baseline"]),
+            moisture_baseline=float(payload["moisture_baseline"]),
+            gelat_scale=float(payload["gelat_scale"]),
+            moisture_scale=float(payload["moisture_scale"]),
+            outlier_z_limit=float(payload.get("outlier_z_limit", 3.2)),
+            softmax_temp=float(payload.get("softmax_temp", 1.0)),
+            torque_clip_norm=float(payload.get("torque_clip_norm", 6.0)),
+            decay_factor=float(payload.get("decay_factor", 0.92)),
+            is_active=False,
+            notes=str(payload.get("notes", "shadow trial")),
+        )
+
+    @staticmethod
+    def _samples_from_payload(payload: Mapping[str, Any]) -> list[object]:
+        from extruder_gelat_accum.barrel_lot_intake import parse_raw_sample
+
+        raw_list = payload.get("samples", [])
+        if not isinstance(raw_list, list):
+            raise ValueError("samples must be a JSON array")
+        default_lot = str(payload.get("lot_key", "lot-default"))
+        return [parse_raw_sample(item, default_lot_id=default_lot) for item in raw_list]
 
 
 class ExtruderHttpServer(ThreadingHTTPServer):

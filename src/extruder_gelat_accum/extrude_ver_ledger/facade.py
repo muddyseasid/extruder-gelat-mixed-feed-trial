@@ -11,6 +11,7 @@ from dataclasses import replace
 from typing import Iterator
 
 from extruder_gelat_accum.extrude_ver_ledger.schemas import (
+    ChangeoverDecisionRecord,
     ExtrudeRuleVersion,
     LedgerAuditSnapshot,
     LedgerConflictError,
@@ -28,7 +29,8 @@ CREATE TABLE IF NOT EXISTS extrude_versions (
     gelat_scale REAL NOT NULL, moisture_scale REAL NOT NULL,
     outlier_z_limit REAL NOT NULL, softmax_temp REAL NOT NULL,
     torque_clip_norm REAL NOT NULL, decay_factor REAL NOT NULL,
-    is_active INTEGER NOT NULL, created_ts_ms INTEGER NOT NULL, notes TEXT NOT NULL
+    is_active INTEGER NOT NULL, created_ts_ms INTEGER NOT NULL, notes TEXT NOT NULL,
+    shadow_version_id TEXT
 );
 CREATE TABLE IF NOT EXISTS lot_commits (
     lot_key TEXT PRIMARY KEY, version_id TEXT NOT NULL, watermark_ts_ms INTEGER NOT NULL,
@@ -44,6 +46,14 @@ CREATE TABLE IF NOT EXISTS torque_snapshots (
     accum_grad_json TEXT NOT NULL, applied_delta_json TEXT NOT NULL,
     watermark_ts_ms INTEGER NOT NULL, digest TEXT NOT NULL, created_ts_ms INTEGER NOT NULL,
     FOREIGN KEY (version_id) REFERENCES extrude_versions(version_id)
+);
+CREATE TABLE IF NOT EXISTS changeover_decisions (
+    decision_id INTEGER PRIMARY KEY AUTOINCREMENT, lot_key TEXT NOT NULL,
+    version_id TEXT NOT NULL, strategy TEXT NOT NULL,
+    window_ms INTEGER NOT NULL, waste_segments INTEGER NOT NULL,
+    changeover_ms REAL NOT NULL, mix_risk REAL NOT NULL,
+    rationale TEXT NOT NULL, evidence_json TEXT NOT NULL, digest TEXT NOT NULL,
+    created_ts_ms INTEGER NOT NULL
 );
 """
 
@@ -78,10 +88,21 @@ class ExtrudeVersionLedger:
                 self._conn.execute("PRAGMA journal_mode = WAL;")
                 self._conn.execute("PRAGMA synchronous = NORMAL;")
             self._conn.executescript(_SCHEMA_SQL)
+            self._migrate_legacy_schema(self._conn)
         with self._write_tx() as cur:
             cnt = int(cur.execute("SELECT COUNT(*) FROM extrude_versions").fetchone()[0])
             if cnt == 0:
                 self._insert_version_row(cur, build_default_rule_version())
+
+    @staticmethod
+    def _migrate_legacy_schema(conn: sqlite3.Connection) -> None:
+        """Add columns introduced after the initial schema to pre-existing databases."""
+        columns = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(extrude_versions)").fetchall()
+        }
+        if "shadow_version_id" not in columns:
+            conn.execute("ALTER TABLE extrude_versions ADD COLUMN shadow_version_id TEXT")
 
     @contextmanager
     def _write_tx(self) -> Iterator[sqlite3.Cursor]:
@@ -96,15 +117,19 @@ class ExtrudeVersionLedger:
                 raise
 
     @staticmethod
-    def _insert_version_row(cur: sqlite3.Cursor, rule: ExtrudeRuleVersion) -> None:
+    def _insert_version_row(
+        cur: sqlite3.Cursor,
+        rule: ExtrudeRuleVersion,
+        shadow_version_id: str | None = None,
+    ) -> None:
         rule.validate()
         cur.execute(
-            "INSERT INTO extrude_versions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO extrude_versions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 rule.version_id, rule.version_seq, rule.gelat_baseline, rule.moisture_baseline,
                 rule.gelat_scale, rule.moisture_scale, rule.outlier_z_limit, rule.softmax_temp,
                 rule.torque_clip_norm, rule.decay_factor, 1 if rule.is_active else 0,
-                rule.created_ts_ms or int(time.time() * 1000), rule.notes,
+                rule.created_ts_ms or int(time.time() * 1000), rule.notes, shadow_version_id,
             ),
         )
 
@@ -286,7 +311,7 @@ class ExtrudeVersionLedger:
             return self._row_to_snapshot(row)
 
     def get_audit_snapshot(self, recent_limit: int = 10) -> LedgerAuditSnapshot:
-        """Read active version, lot counts, latest snapshot, and recent commits."""
+        """Read active version, lot counts, latest snapshot, shadow, and changeovers."""
         with self._lock:
             active = self.get_active_version()
             total_versions = int(self._conn.execute("SELECT COUNT(*) FROM extrude_versions").fetchone()[0])
@@ -304,6 +329,13 @@ class ExtrudeVersionLedger:
                 "SELECT * FROM lot_commits ORDER BY committed_ts_ms DESC, lot_key DESC LIMIT ?",
                 (max(1, recent_limit),),
             ).fetchall()
+            changeover_rows = self._conn.execute(
+                "SELECT * FROM changeover_decisions ORDER BY decision_id DESC LIMIT ?",
+                (max(1, recent_limit),),
+            ).fetchall()
+            shadow_row = self._conn.execute(
+                "SELECT shadow_version_id FROM extrude_versions WHERE is_active = 1 LIMIT 1"
+            ).fetchone()
             return LedgerAuditSnapshot(
                 active_version=active,
                 total_versions=total_versions,
@@ -311,7 +343,99 @@ class ExtrudeVersionLedger:
                 retracted_lots=retracted,
                 latest_snapshot=self._row_to_snapshot(snap_row) if snap_row else None,
                 recent_lots=tuple(self._row_to_lot(r) for r in lot_rows),
+                shadow_version_id=(
+                    str(shadow_row["shadow_version_id"])
+                    if shadow_row and shadow_row["shadow_version_id"] is not None
+                    else None
+                ),
+                recent_changeovers=tuple(self._row_to_changeover(r) for r in changeover_rows),
             )
+
+    def set_shadow_version(
+        self,
+        shadow_version_id: str | None,
+        expected_version_seq: int | None = None,
+    ) -> str | None:
+        """Attach or clear a shadow (trial) rule version on the active production version."""
+        with self._write_tx() as cur:
+            if expected_version_seq is not None:
+                self._require_active_seq(cur, expected_version_seq)
+            active = cur.execute(
+                "SELECT version_id FROM extrude_versions WHERE is_active = 1 LIMIT 1"
+            ).fetchone()
+            if active is None:
+                raise LedgerNotFoundError("No active version available")
+            cur.execute(
+                "UPDATE extrude_versions SET shadow_version_id = ? WHERE is_active = 1",
+                (shadow_version_id,),
+            )
+            return shadow_version_id
+
+    def get_shadow_version_id(self) -> str | None:
+        """Return the currently attached shadow version id, if any."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT shadow_version_id FROM extrude_versions WHERE is_active = 1 LIMIT 1"
+            ).fetchone()
+            if row is None or row["shadow_version_id"] is None:
+                return None
+            return str(row["shadow_version_id"])
+
+    @staticmethod
+    def _row_to_changeover(row: sqlite3.Row) -> ChangeoverDecisionRecord:
+        return ChangeoverDecisionRecord(
+            decision_id=int(row["decision_id"]),
+            lot_key=str(row["lot_key"]),
+            version_id=str(row["version_id"]),
+            strategy=str(row["strategy"]),
+            window_ms=int(row["window_ms"]),
+            waste_segments=int(row["waste_segments"]),
+            changeover_ms=float(row["changeover_ms"]),
+            mix_risk=float(row["mix_risk"]),
+            rationale=str(row["rationale"]),
+            evidence=json.loads(str(row["evidence_json"])) or {},
+            digest=str(row["digest"]),
+            created_ts_ms=int(row["created_ts_ms"]),
+        )
+
+    def record_changeover_decision(
+        self,
+        lot_key: str,
+        version_id: str,
+        strategy: str,
+        window_ms: int,
+        waste_segments: int,
+        changeover_ms: float,
+        mix_risk: float,
+        rationale: str,
+        evidence: dict[str, object],
+        digest: str,
+    ) -> ChangeoverDecisionRecord:
+        """Persist a changeover arbitration decision and the evidence behind it."""
+        with self._write_tx() as cur:
+            cur.execute(
+                "INSERT INTO changeover_decisions (lot_key, version_id, strategy, window_ms, "
+                "waste_segments, changeover_ms, mix_risk, rationale, evidence_json, digest, "
+                "created_ts_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    lot_key, version_id, strategy, window_ms, waste_segments, changeover_ms,
+                    mix_risk, rationale, json.dumps(evidence, sort_keys=True), digest,
+                    int(time.time() * 1000),
+                ),
+            )
+            row = cur.execute(
+                "SELECT * FROM changeover_decisions WHERE decision_id = ?", (cur.lastrowid,)
+            ).fetchone()
+            return self._row_to_changeover(row)
+
+    def list_changeover_decisions(self, limit: int = 10) -> tuple[ChangeoverDecisionRecord, ...]:
+        """List the most recent changeover arbitration decisions."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM changeover_decisions ORDER BY decision_id DESC LIMIT ?",
+                (max(1, limit),),
+            ).fetchall()
+            return tuple(self._row_to_changeover(r) for r in rows)
 
     def close(self) -> None:
         with self._lock:

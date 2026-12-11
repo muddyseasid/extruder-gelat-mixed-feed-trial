@@ -5,6 +5,7 @@ from extruder_gelat_accum.extrude_ver_ledger.facade import (
     build_default_rule_version,
 )
 from extruder_gelat_accum.extrude_ver_ledger.schemas import (
+    ChangeoverDecisionRecord,
     ExtrudeRuleVersion,
     LedgerAuditSnapshot,
     LedgerConflictError,
@@ -16,6 +17,7 @@ from extruder_gelat_accum.extrude_ver_ledger.schemas import (
 )
 
 __all__ = [
+    "ChangeoverDecisionRecord",
     "ExtrudeRuleVersion",
     "ExtrudeVersionLedger",
     "LedgerAuditSnapshot",

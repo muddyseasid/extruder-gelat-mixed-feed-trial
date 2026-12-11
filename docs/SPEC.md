@@ -26,6 +26,7 @@
 | `screw_rpm` | `float` | 螺杆转速（RPM，非负） |
 | `op_mode` | `str` | 工况标记，仅 `ACTIVE` 参与计算；`IDLE`/`PURGE`/`PAD` 强制掩码 |
 | `is_valid` | `bool` | 硬件校验标记，`false` 强制掩码 |
+| `species` | `str` | 料种标签（`AQUA` 高淀粉鱼料 / `LIVESTOCK` 高纤维畜料 / `UNSPECIFIED` 旧数据回退），缺省为 `UNSPECIFIED` |
 
 ### 2.2 因果水位与掩码过滤规则
 
@@ -46,6 +47,17 @@
   5. `multi_shard`（按模孔区段分片并行归约后合并）
   6. `padded_masked`（混入 `PAD`/`PURGE`/`NaN`/哨兵掩码行）
 - 迟到料批撤回后，剩余累积控制增量与未提交该料批时的参考结果最大绝对误差必须满足 `<= 1e-12`。
+- **多料种隔离**：异料混批中，各料种的分区对齐产出（权重、平均梯度、摘要）必须与将该料种单独作为整批输入时的结果逐位一致（`<= 1e-12`，摘要相等）；高淀粉鱼料与高纤维畜料之间不得出现糊化/水分串扰。掩码与隔离样本对任一料种的贡献严格为 `0`。
+- **影子配方隔离**：灰色试行新配方时，生产累积器的 `step_count` 与 `cumulative_params` 必须逐位不变；影子累积在独立 `version_id` 槽位完成，不并入生产槽位。
+- **换方裁决**：长窗（低废料、换产期长）与快切（换产快、易混料）策略须经加权裁决，超限混料风险一律硬性拦截并降级；裁决须带稳定摘要并落库留存凭据。
+
+## 2.4 换方策略裁决规格
+
+`changeover_arbiter` 对每个候选按 `waste_weight * waste_segments + changeover_weight * (changeover_ms / max_changeover_ms) + mix_risk_weight * mix_risk` 计算越界代价并取最小者，其中：
+
+- `mix_risk > max_mix_risk`（默认 `0.35`）或 `changeover_ms > max_changeover_ms`（默认 `900000`）的候选被硬性淘汰；
+- 全部候选均不可行时，回退选择混料风险最低者并标记 `feasible=false`，绝不返回空裁决；
+- 裁决记录 `strategy`、`window_ms`、`waste_segments`、`changeover_ms`、`mix_risk`、`scores`、`disqualifications`、`rationale` 与 `digest`，写入 `changeover_decisions` 表并可经 `GET /api/v1/extruder/audit` 追溯。
 
 ## 3. CLI 子命令规格
 
@@ -53,7 +65,8 @@
 | --- | --- | --- |
 | `demo` / `run` | `--count`、`--seed`、`--db` | 输出 JSON 诊断摘要（含六态最大偏差、激活版本、隔离计数、水位与检查点摘要），全部通过返回 `0` |
 | `bench` | `--items`、`--batches`、`--seed` | 输出 JSON 基准报告（吞吐量、P95 微批时延、`tracemalloc` 峰值内存与增长比），返回 `0` |
-| `fault-replay` / `fuzz` | `--seed` | 验证六态对拍、乐观锁冲突拦截、版本回滚暂存隔离与迟到料批撤回等价，全部通过返回 `0` |
+| `fault-replay` / `fuzz` | `--seed` | 验证六态对拍、乐观锁冲突拦截、版本回滚暂存隔离、迟到料批撤回等价、料种隔离、影子隔离与换方裁决一致性，全部通过返回 `0` |
+| `accept` | `--seed`、`--count` | 多料种换方两项验收：异料混批各产出对齐独立整批 + 换方策略裁决并留凭据，全部通过返回 `0` |
 | `serve` | `--host`、`--port`、`--db` | 启动标准库多线程 HTTP 服务，直至收到中断信号 |
 
 ## 4. HTTP API 规格
@@ -66,10 +79,16 @@
   - 请求体：`{"lot_key": "...", "watermark_ts_ms": 1735000000000, "samples": [...], "finalize": true, "expected_version_seq": 1}`
   - 同一 `lot_key` 重复提交返回 `already_committed: true`，不会重复累积梯度。
 - `GET /api/v1/extruder/ledger` -> `200 OK`：返回当前激活规则版本、全部历史版本列表、累积器状态与最近水位。
-- `GET /api/v1/extruder/audit?limit=10` -> `200 OK`：返回 SQLite WAL 账本提交数、撤回数、最新快照与最近料批明细。
+- `GET /api/v1/extruder/audit?limit=10` -> `200 OK`：返回 SQLite WAL 账本提交数、撤回数、最新快照、影子版本、最近料批明细与最近换方裁决记录。
 - `POST /api/v1/extruder/rollback` -> `200 OK` / `404 Not Found` / `409 Conflict`：
   - 请求体：`{"target_version_id": "cond-v1", "expected_version_seq": 2}`
   - 版本序号不匹配返回 `409 Conflict`；目标版本不存在返回 `404 Not Found`。
+- `POST /api/v1/extruder/shadow` -> `200 OK` / `400 Bad Request`：
+  - 请求体：`{"lot_key": "...", "watermark_ts_ms": ..., "trial_rule": {...}, "samples": [...]}`
+  - 返回影子评估：`production_untouched`、`shadow_isolated`、`shadow_applied_delta`、生产步次等。
+- `POST /api/v1/extruder/changeover` -> `200 OK` / `400 Bad Request`：
+  - 请求体：`{"lot_key": "..."}`（省略候选则使用内置长窗/快切对照）或 `{"lot_key": "...", "candidates": [{...}]}`
+  - 返回 `decision`（含策略、评分、淘汰原因、摘要）与已落库的 `record`。
 - 未匹配路径一律返回 `404 Not Found`：`{"error": "not_found", "method": "...", "path": "..."}`。
 
 ## 5. 二期演进兼容要求

@@ -7,11 +7,18 @@ from typing import Iterable, Mapping
 
 from extruder_gelat_accum.barrel_lot_intake.schemas import (
     ACTIVE_OP_MODE,
+    UNSPECIFIED_SPECIES,
     CanonicalBarrelSample,
     IntakeBatchResult,
     IntakePolicy,
     RawBarrelSample,
 )
+
+
+def normalize_species(raw_species: object) -> str:
+    """Normalize a feed-species tag to its upper-case canonical form."""
+    text = str(raw_species or "").strip().upper()
+    return text if text else UNSPECIFIED_SPECIES
 
 
 def build_canonical_key(
@@ -41,6 +48,7 @@ def parse_raw_sample(payload: Mapping[str, object], default_lot_id: str = "lot-d
         screw_rpm=float(payload.get("screw_rpm", 280.0)),
         op_mode=str(payload.get("op_mode", ACTIVE_OP_MODE)).upper(),
         is_valid=bool(payload.get("is_valid", True)),
+        species=normalize_species(payload.get("species", UNSPECIFIED_SPECIES)),
     )
 
 
@@ -124,6 +132,7 @@ class BarrelLotIntakeGate:
                 screw_torque_nm=raw.screw_torque_nm,
                 screw_rpm=raw.screw_rpm,
                 is_late=is_late,
+                species=normalize_species(raw.species),
             )
 
         ordered = tuple(
@@ -138,3 +147,16 @@ class BarrelLotIntakeGate:
             late_flagged_ids=tuple(sorted(late_ids)),
             duplicate_dropped_ids=tuple(sorted(duplicate_ids)),
         )
+
+
+def partition_by_species(
+    samples: Iterable[CanonicalBarrelSample],
+) -> dict[str, tuple[CanonicalBarrelSample, ...]]:
+    """Group canonical samples by normalized feed species in canonical-key order."""
+    grouped: dict[str, list[CanonicalBarrelSample]] = {}
+    for sample in samples:
+        grouped.setdefault(normalize_species(sample.species), []).append(sample)
+    return {
+        species: tuple(sorted(rows, key=lambda row: row.canonical_key))
+        for species, rows in sorted(grouped.items())
+    }

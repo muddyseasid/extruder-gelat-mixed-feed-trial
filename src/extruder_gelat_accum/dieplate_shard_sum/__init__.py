@@ -5,6 +5,7 @@ from extruder_gelat_accum.dieplate_shard_sum.facade import (
     canonical_tree_reduce_pairs,
     dd_add,
     dd_sub,
+    envelope_digest,
     merge_shard_envelopes,
     retract_shard_envelope,
 )
@@ -22,6 +23,7 @@ __all__ = [
     "canonical_tree_reduce_pairs",
     "dd_add",
     "dd_sub",
+    "envelope_digest",
     "merge_shard_envelopes",
     "retract_shard_envelope",
 ]

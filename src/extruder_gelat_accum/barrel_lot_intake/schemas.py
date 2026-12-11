@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 
 ACTIVE_OP_MODE = "ACTIVE"
 INACTIVE_OP_MODES = frozenset({"IDLE", "PURGE", "PAD", "CALIBRATE", "MAINTENANCE"})
+UNSPECIFIED_SPECIES = "UNSPECIFIED"
+"""Species tag used when a sample does not declare an aqua/livestock feed type."""
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,7 @@ class RawBarrelSample:
     screw_rpm: float
     op_mode: str = ACTIVE_OP_MODE
     is_valid: bool = True
+    species: str = UNSPECIFIED_SPECIES
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -60,6 +63,7 @@ class RawBarrelSample:
             "screw_rpm": self.screw_rpm,
             "op_mode": self.op_mode,
             "is_valid": self.is_valid,
+            "species": self.species,
         }
 
 
@@ -80,6 +84,7 @@ class CanonicalBarrelSample:
     screw_torque_nm: float
     screw_rpm: float
     is_late: bool = False
+    species: str = UNSPECIFIED_SPECIES
 
 
 @dataclass(frozen=True)

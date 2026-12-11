@@ -153,7 +153,8 @@ def retract_shard_envelope(
     )
 
 
-def _envelope_digest(env: ShardGradientEnvelope) -> str:
+def envelope_digest(env: ShardGradientEnvelope) -> str:
+    """Stable 16-hex-char digest of an envelope's weights and mean gradient."""
     payload = "|".join(
         [
             env.version_id,
@@ -163,6 +164,10 @@ def _envelope_digest(env: ShardGradientEnvelope) -> str:
         ]
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _envelope_digest(env: ShardGradientEnvelope) -> str:
+    return envelope_digest(env)
 
 
 class DieplateShardReducer:

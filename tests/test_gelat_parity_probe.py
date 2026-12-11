@@ -91,8 +91,33 @@ class TestGelatParityProbe(unittest.TestCase):
             "rollback_isolated",
             "retraction_passed",
             "all_passed",
+            "species_isolation_passed",
+            "shadow_isolated",
+            "changeover_consistent",
         ):
             self.assertIn(key, payload)
+
+    def test_species_isolation_parity_matches_whole_batch(self) -> None:
+        from dataclasses import replace
+
+        wm = 1_735_000_000_000
+        raw = generate_synthetic_extruder_lot(count=40, watermark_ts_ms=wm, include_noise=False)
+        mixed = [
+            replace(row, species="AQUA" if idx % 2 == 0 else "LIVESTOCK")
+            for idx, row in enumerate(raw)
+        ]
+        report = GelatParityProbe().run_species_isolation_parity(mixed, watermark_ts_ms=wm)
+        self.assertTrue(report["all_passed"])
+        self.assertLessEqual(report["max_species_delta"], 1e-12)
+        self.assertEqual(len(report["species"]), 2)
+
+    def test_fault_replay_reports_new_acceptance_items(self) -> None:
+        report = GelatParityProbe().run_fault_replay(seed=9908)
+        self.assertTrue(report.species_isolation_passed)
+        self.assertTrue(report.shadow_isolated)
+        self.assertTrue(report.changeover_consistent)
+        self.assertEqual(report.changeover_strategy, "long_window")
+        self.assertLessEqual(report.max_species_delta, 1e-12)
 
 
 if __name__ == "__main__":

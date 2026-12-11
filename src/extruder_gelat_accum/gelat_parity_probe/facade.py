@@ -6,14 +6,19 @@ import math
 import random
 import time
 import tracemalloc
+from dataclasses import replace
 from typing import Sequence
 
 from extruder_gelat_accum.barrel_lot_intake import (
     BarrelLotIntakeGate,
     IntakePolicy,
     RawBarrelSample,
+    normalize_species,
 )
-from extruder_gelat_accum.dieplate_shard_sum import DieplateShardReducer
+from extruder_gelat_accum.dieplate_shard_sum import (
+    DieplateShardReducer,
+    merge_shard_envelopes,
+)
 from extruder_gelat_accum.extrude_ver_ledger import (
     ExtrudeRuleVersion,
     ExtrudeVersionLedger,
@@ -81,6 +86,29 @@ def generate_synthetic_extruder_lot(
 
 def _max_vec_diff(left: Sequence[float], right: Sequence[float]) -> float:
     return max((abs(a - b) for a, b in zip(left, right)), default=0.0)
+
+
+def _chosen(decision: object) -> object:
+    for candidate in decision.candidates:  # type: ignore[attr-defined]
+        if candidate.strategy == decision.chosen_strategy:  # type: ignore[attr-defined]
+            return candidate
+    raise ValueError("chosen strategy not among candidates")
+
+
+def _ruling_window(decision: object) -> int:
+    return int(_chosen(decision).window_ms)  # type: ignore[attr-defined]
+
+
+def _ruling_waste(decision: object) -> int:
+    return int(_chosen(decision).waste_segments)  # type: ignore[attr-defined]
+
+
+def _ruling_changeover(decision: object) -> float:
+    return float(_chosen(decision).changeover_ms)  # type: ignore[attr-defined]
+
+
+def _ruling_mix(decision: object) -> float:
+    return float(_chosen(decision).mix_risk)  # type: ignore[attr-defined]
 
 
 def _max_moment_diff(
@@ -195,9 +223,81 @@ class GelatParityProbe:
         )
 
     def _reduce_for_rule(self, rule: ExtrudeRuleVersion, intake_samples: Sequence[object]) -> object:
-        norm = StarchMoistureNormalizer(rule).normalize_batch(intake_samples)  # type: ignore[arg-type]
-        fenced = PuffOutlierFence(rule).fence_batch(norm.samples)
-        return DieplateShardReducer(rule).reduce_by_die_zone(fenced.accepted).merged_envelope
+        from extruder_gelat_accum.feed_species import SpeciesCalibrator
+
+        calibrator = SpeciesCalibrator(rule)
+        envelope_by_species = []
+        for species_id, partition in calibrator.partition(intake_samples).items():  # type: ignore[arg-type]
+            norm_out = calibrator.normalize_species(species_id, partition.samples)
+            fenced = PuffOutlierFence(rule).fence_batch(norm_out.samples)
+            env = DieplateShardReducer(rule).reduce_by_die_zone(fenced.accepted).merged_envelope
+            envelope_by_species.append(
+                replace(env, shard_id=f"SPECIES-{species_id}")
+            )
+        if len(envelope_by_species) == 1:
+            return envelope_by_species[0]
+        if not envelope_by_species:
+            return DieplateShardReducer(rule).reduce_by_die_zone(()).merged_envelope
+        return merge_shard_envelopes(
+            envelope_by_species,
+            target_shard_id="LOT-SPECIES-MERGED",
+            version_id=rule.version_id,
+        )
+
+    def run_species_isolation_parity(
+        self,
+        samples: Sequence[RawBarrelSample],
+        watermark_ts_ms: int,
+    ) -> dict[str, object]:
+        """Verify a mixed-species lot equals each species processed as its own whole batch."""
+        gate = BarrelLotIntakeGate(IntakePolicy(watermark_ts_ms=watermark_ts_ms))
+        from extruder_gelat_accum.feed_species import SpeciesCalibrator
+
+        intake_mixed = gate.ingest("MIXED", samples)
+        calibrator = SpeciesCalibrator(self._rule)
+
+        per_species_mixed: dict[str, tuple[float, ...]] = {}
+        for species_id, partition in calibrator.partition(intake_mixed.active_samples).items():
+            norm_out = calibrator.normalize_species(species_id, partition.samples)
+            fenced = PuffOutlierFence(self._rule).fence_batch(norm_out.samples)
+            env = DieplateShardReducer(self._rule).reduce_by_die_zone(
+                fenced.accepted
+            ).merged_envelope
+            per_species_mixed[species_id] = env.mean_gradient()
+
+        worst = 0.0
+        records = []
+        for species_id, mixed_grad in per_species_mixed.items():
+            rows = [
+                row for row in samples
+                if normalize_species(row.species) == species_id
+            ]
+            intake_whole = gate.ingest(f"WHOLE-{species_id}", rows)
+            norm_out = calibrator.normalize_species(species_id, intake_whole.active_samples)
+            fenced = PuffOutlierFence(self._rule).fence_batch(norm_out.samples)
+            whole_env = DieplateShardReducer(self._rule).reduce_by_die_zone(
+                fenced.accepted
+            ).merged_envelope
+            diff = _max_vec_diff(mixed_grad, whole_env.mean_gradient())
+            worst = max(worst, diff)
+            records.append(
+                {
+                    "species_id": species_id,
+                    "mixed_active": len(
+                        [r for r in intake_mixed.active_samples
+                         if normalize_species(r.species) == species_id]
+                    ),
+                    "whole_active": whole_env.active_count,
+                    "max_gradient_delta": diff,
+                    "matched": diff <= self._tolerance,
+                }
+            )
+        return {
+            "watermark_ts_ms": watermark_ts_ms,
+            "max_species_delta": worst,
+            "all_passed": worst <= self._tolerance,
+            "species": records,
+        }
 
     def run_fault_replay(self, seed: int = 9908) -> FaultReplayReport:
         """Verify 6-mode parity, optimistic lock rejection, rollback isolation, and retraction."""
@@ -243,14 +343,85 @@ class GelatParityProbe:
             step_ref = ref_accum.finalize_step()
             retract_diff = _max_vec_diff(step_after.applied_delta, step_ref.applied_delta)
             retract_ok = retract_diff <= self._tolerance
+
+            # Species-isolation: a mixed aqua/livestock lot must equal each species
+            # processed as its own independent whole batch.
+            mixed = [
+                replace(row, species="AQUA" if idx % 2 == 0 else "LIVESTOCK")
+                for idx, row in enumerate(samples)
+            ]
+            species_report = self.run_species_isolation_parity(
+                mixed, watermark_ts_ms=wm
+            )
+            species_ok = bool(species_report["all_passed"])
+
+            # Shadow recipe: trial accumulates isolated, production untouched.
+            from extruder_gelat_accum.shadow_recipe import ShadowRecipeEvaluator
+
+            prod_accum = ScrewTorqueAccumulator(rolled)
+            evaluator = ShadowRecipeEvaluator(prod_accum)
+            trial_rule = ExtrudeRuleVersion(
+                "cond-trial-shadow", 3, 85.2, 26.8, 4.2, 2.6, 3.4, 1.1, 6.2, 0.93,
+                notes="Trial high-fiber recipe",
+            )
+            shadow_eval = evaluator.evaluate(
+                trial_rule,
+                (
+                    self._reduce_for_rule(  # type: ignore[arg-type]
+                        rolled, intake_a.active_samples
+                    ),
+                ),
+            )
+            shadow_ok = shadow_eval.production_untouched and shadow_eval.shadow_isolated
+
+            # Changeover arbitration: long-window vs fast-cut, evidence persisted.
+            from extruder_gelat_accum.changeover_arbiter import ChangeoverArbiter
+
+            ruling = ChangeoverArbiter().arbitrate_default()
+            record = ledger.record_changeover_decision(
+                lot_key="FAULT-CHANGEOVER",
+                version_id=rolled.version_id,
+                strategy=ruling.chosen_strategy,
+                window_ms=_ruling_window(ruling),
+                waste_segments=_ruling_waste(ruling),
+                changeover_ms=_ruling_changeover(ruling),
+                mix_risk=_ruling_mix(ruling),
+                rationale=ruling.rationale,
+                evidence={
+                    "scores": ruling.scores,
+                    "disqualifications": ruling.disqualifications,
+                },
+                digest=ruling.digest,
+            )
+            persisted = ledger.list_changeover_decisions(limit=1)
+            changeover_ok = (
+                ruling.feasible
+                and ruling.chosen_strategy == "long_window"
+                and bool(persisted)
+                and persisted[0].digest == ruling.digest
+            )
         finally:
             ledger.close()
 
+        all_ok = (
+            parity.all_passed
+            and conflict_caught
+            and rollback_isolated
+            and retract_ok
+            and species_ok
+            and shadow_ok
+            and changeover_ok
+        )
         return FaultReplayReport(
             parity_passed=parity.all_passed, max_parity_delta=parity.max_overall_delta,
             conflict_caught=conflict_caught, rollback_isolated=rollback_isolated,
             retraction_max_delta=retract_diff, retraction_passed=retract_ok,
-            all_passed=parity.all_passed and conflict_caught and rollback_isolated and retract_ok,
+            all_passed=all_ok,
+            species_isolation_passed=species_ok,
+            max_species_delta=float(species_report["max_species_delta"]),
+            shadow_isolated=shadow_ok,
+            changeover_consistent=changeover_ok,
+            changeover_strategy=ruling.chosen_strategy,
         )
 
     def run_streaming_benchmark(
